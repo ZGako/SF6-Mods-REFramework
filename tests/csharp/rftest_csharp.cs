@@ -44,6 +44,14 @@ public class RfTestCsharp {
     [DllImport("kernel32.dll")]
     static extern UIntPtr VirtualQuery(IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, UIntPtr dwLength);
 
+    const string CallbackPostTest = "Callback(UpdateBehavior, Post) fires in Post, not Pre";
+    static bool s_postMarkersInstalled;
+    static bool s_postMarkersActive;
+    static bool s_afterUpdateBehaviorPre;
+    static int s_postTotal;
+    static int s_postAfterPre;
+    static bool s_postFinished;
+
     static string ResultsPath() {
         var game = Path.GetDirectoryName(Environment.ProcessPath);
         return Path.Combine(game, "reframework", "data", "rftest", "results", "csharp.json");
@@ -148,6 +156,7 @@ public class RfTestCsharp {
     public static void Main() {
         lock (s_lock) {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
+            if (!s_postFinished) Record(CallbackPostTest, "FAIL", "pending: no UpdateBehavior Post callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
             Record(WeakFinalizeTest, "FAIL", "pending: waiting for other tests before testing released ManagedObject finalization");
@@ -234,6 +243,12 @@ public class RfTestCsharp {
 
     [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
     public static void OnUpdateBehavior() {
+        if (!s_postMarkersInstalled) {
+            s_postMarkersInstalled = true;
+            UpdateBehavior.Pre += OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post += OnUpdateBehaviorPostMarker;
+        }
+
         if (Volatile.Read(ref s_weakStage) >= 2) return;
 
         if (!Volatile.Read(ref s_finished)) {
@@ -251,6 +266,37 @@ public class RfTestCsharp {
         bool ready;
         lock (s_lock) ready = s_finished && s_mainDone && s_frameDone;
         if (ready) StepWeakFinalizeTest();
+    }
+
+    static void OnUpdateBehaviorPreMarker() {
+        if (s_postMarkersActive) s_afterUpdateBehaviorPre = true;
+    }
+
+    static void OnUpdateBehaviorPostMarker() {
+        s_afterUpdateBehaviorPre = false;
+        s_postMarkersActive = true;
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Post)]
+    public static void OnUpdateBehaviorPost() {
+        if (Volatile.Read(ref s_postFinished) || !s_postMarkersActive) return;
+
+        bool afterPre = s_afterUpdateBehaviorPre;
+        int total = Interlocked.Increment(ref s_postTotal);
+        if (afterPre) Interlocked.Increment(ref s_postAfterPre);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_postFinished) return;
+            s_postFinished = true;
+            UpdateBehavior.Pre -= OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post -= OnUpdateBehaviorPostMarker;
+            int inPost = s_postAfterPre;
+            var detail = $"{inPost} of {total} [Callback(UpdateBehavior, Post)] calls ran after UpdateBehavior.Pre and before UpdateBehavior.Post";
+            Record(CallbackPostTest, inPost == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
